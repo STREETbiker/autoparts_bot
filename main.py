@@ -672,8 +672,7 @@ async def finish_addition(context, message, user, record, messages=()):
         await message.reply_text("Дополнение сохранено. Доставка уведомления менеджеру не подтверждена.")
         return
     await message.reply_text(
-        "Спасибо! Дополнение к Вашему запросу отправлено.\n\n"
-        "Если хотите добавить ещё что-нибудь, нажмите кнопку ниже.",
+        "✅ Дополнение сохранено.",
         reply_markup=get_request_keyboard("➕ Добавить ещё", request_id),
     )
 
