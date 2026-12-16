@@ -490,6 +490,7 @@ async def get_city(update, context, draft):
     )
     try:
         await send_text(context.bot, ADMIN_CHAT_ID, admin_message, get_reply_keyboard(client_chat_id))
+        context.bot_data["last_admin_thread"] = (client_chat_id, request_id)
     except Exception:
         logger.exception("Не удалось отправить уведомление администратору")
 
@@ -531,17 +532,17 @@ async def add_more_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.message.reply_text("Укажите дополнительные запчасти или напишите комментарий:")
 
 
-def client_details(data, user):
-    telegram_user = f"@{user.username}" if user.username else (user.full_name or str(user.id))
-    return (
-        f"👤 Клиент: {data.get('client', user.full_name or '')}\n"
-        f"📞 Телефон: {data.get('phone', '')}\n"
-        f"📍 Город: {data.get('city', '')}\n"
-        f"📊 Источник: {data.get('source', 'Telegram / прямой')}\n"
-        f"💬 Telegram: {telegram_user}\n"
-        f"🆔 Telegram ID: {user.id}\n"
-        f"🔢 VIN: {data.get('vin', '')}"
-    )
+def admin_notice_header(context, title, thread, data, user):
+    name = " ".join((data.get("client") or user.full_name or str(user.id)).split())[:80]
+    lines = [f"{title} · {name}"]
+    if context.bot_data.get("last_admin_thread") != thread:
+        contact = f"@{user.username}" if user.username else f"Telegram ID {user.id}"
+        if data.get("phone"):
+            contact += f" · {data['phone'][:40]}"
+        if thread[1]:
+            contact += f" · Заявка {thread[1][:8]}"
+        lines.append(contact)
+    return "\n".join(lines)
 
 
 def media_input(message):
@@ -608,24 +609,27 @@ async def relay_client(context, messages, user, record):
         return
 
     keyboard = get_reply_keyboard(chat_id)
+    thread = (chat_id, latest.get("request_id"))
+    header = admin_notice_header(context, "💬 Сообщение", thread, latest, user)
     try:
         if is_attachment:
             notice = await context.bot.send_message(
                 chat_id=ADMIN_CHAT_ID,
-                text="💬 СООБЩЕНИЕ ОТ КЛИЕНТА\n\n" + client_details(latest, user)[:1500],
+                text=header,
                 reply_markup=keyboard,
             )
             await copy_attachments(context.bot, ADMIN_CHAT_ID, messages, notice.message_id)
         else:
             await send_text(
                 context.bot, ADMIN_CHAT_ID,
-                f"💬 СООБЩЕНИЕ ОТ КЛИЕНТА\n\n{client_details(latest, user)}\n\n{content}",
+                f"{header}\n{content}",
                 keyboard,
             )
     except Exception:
         logger.exception("Не удалось доставить сообщение клиента")
         await message.reply_text("Доставка сообщения не подтверждена. Попробуйте ещё раз.")
         return
+    context.bot_data["last_admin_thread"] = thread
     await message.reply_text(
         "✅ Ваше сообщение отправлено менеджеру.",
         reply_markup=get_request_keyboard(request_id=latest["request_id"]) if latest else None,
@@ -652,12 +656,14 @@ async def finish_addition(context, message, user, record, messages=()):
         await message.reply_text("Запись дополнения не подтверждена. Для повтора отправьте /retry_addition.")
         return
     keyboard = get_reply_keyboard(chat_id)
+    thread = (chat_id, request_id)
+    latest = record.get("latest", {})
+    data = latest if latest.get("request_id") == request_id else {}
+    header = admin_notice_header(context, "📝 Дополнение", thread, data, user)
     try:
         await send_text(
             context.bot, ADMIN_CHAT_ID,
-            f"📝 ДОПОЛНЕНИЕ К ЗАПРОСУ\n\n"
-            f"{client_details(record.get('latest', {}), user)}\n"
-            f"📋 ID заявки: {request_id}\n\n{pending['content']}",
+            header if pending["message_ids"] else f"{header}\n{pending['content']}",
             keyboard,
         )
         if messages and pending["message_ids"]:
@@ -671,6 +677,7 @@ async def finish_addition(context, message, user, record, messages=()):
         logger.exception("Дополнение сохранено, доставка уведомления не подтверждена")
         await message.reply_text("Дополнение сохранено. Доставка уведомления менеджеру не подтверждена.")
         return
+    context.bot_data["last_admin_thread"] = thread
     await message.reply_text(
         # Невидимые символы расширяют сообщение и кнопки под ним.
         "Добавлено к заявке" + "\u2800" * 12,
