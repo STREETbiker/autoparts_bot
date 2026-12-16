@@ -3,6 +3,9 @@ import asyncio
 import logging
 import datetime
 import time
+import json
+from copy import deepcopy
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 from threading import Thread, Lock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -12,10 +15,11 @@ from oauth2client.service_account import ServiceAccountCredentials
 from telegram import (
     Update, ReplyKeyboardMarkup, ReplyKeyboardRemove, KeyboardButton,
     InlineKeyboardMarkup, InlineKeyboardButton,
+    InputMediaPhoto, InputMediaVideo, InputMediaDocument,
 )
 from telegram.ext import (
     Application, CommandHandler, MessageHandler, CallbackQueryHandler,
-    ConversationHandler, ContextTypes, ApplicationHandlerStop, filters,
+    ContextTypes, filters,
 )
 
 
@@ -28,6 +32,8 @@ ADMIN_CHAT_ID = 1112183569
 
 SHEET_ID = "19klP5Uw-_gLe8LS9N5-dzs_53qhAucQisACPMGLbpzs"
 WORKSHEET_NAME = "Запросы"
+STATE_SHEET = "_bot_state"
+REQUEST_HEADERS = ["Telegram username", "Telegram ID", "ID заявки"]
 GOOGLE_CREDENTIALS_FILE = "/etc/secrets/service_account.json"
 
 TIMEZONE = ZoneInfo("Europe/Chisinau")
@@ -49,9 +55,10 @@ def get_source(context):
     return "Telegram / прямой"
 
 
-def get_request_keyboard(add_text="➕ Добавить к запросу"):
+def get_request_keyboard(add_text="➕ Добавить к запросу", request_id=None):
+    callback = f"add_more:{request_id}" if request_id else "add_more"
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton(add_text, callback_data="add_more")],
+        [InlineKeyboardButton(add_text, callback_data=callback)],
         [InlineKeyboardButton("🆕 Новый запрос", callback_data="new_request")],
     ])
 
@@ -71,10 +78,6 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
-
-if not BOT_TOKEN:
-    raise RuntimeError("Не задана переменная окружения BOT_TOKEN")
-
 
 # ==================================================
 # HEALTH SERVER / WATCHDOG
@@ -104,7 +107,7 @@ class HealthHandler(BaseHTTPRequestHandler):
         state = get_health()
         watchdog_fresh = (
             state["last_watchdog_ok"] > 0
-            and time.time() - state["last_watchdog_ok"] < WATCHDOG_STALE_SECONDS
+            and time.monotonic() - state["last_watchdog_ok"] < WATCHDOG_STALE_SECONDS
         )
         healthy = state["started"] and state["telegram_ok"] and watchdog_fresh
         status = 200 if healthy else 503
@@ -132,33 +135,155 @@ def start_health_server():
 # GOOGLE SHEETS
 # ==================================================
 
-scope = [
-    "https://spreadsheets.google.com/feeds",
-    "https://www.googleapis.com/auth/drive",
-]
-creds = ServiceAccountCredentials.from_json_keyfile_name(
-    GOOGLE_CREDENTIALS_FILE, scope
-)
-google_client = gspread.authorize(creds)
-sheet = google_client.open_by_key(SHEET_ID).worksheet(WORKSHEET_NAME)
+class SheetsStore:
+    """Служебный лист хранит по одной записи на приватный чат."""
+
+    def __init__(self):
+        credentials = ServiceAccountCredentials.from_json_keyfile_name(
+            GOOGLE_CREDENTIALS_FILE,
+            ["https://spreadsheets.google.com/feeds", "https://www.googleapis.com/auth/drive"],
+        )
+        self.book = gspread.authorize(credentials).open_by_key(SHEET_ID)
+        try:
+            self.state = self.book.worksheet(STATE_SHEET)
+        except gspread.WorksheetNotFound:
+            self.book.batch_update({"requests": [{"addSheet": {"properties": {
+                "title": STATE_SHEET, "hidden": True, "gridProperties": {"columnCount": 2},
+            }}}]})
+            self.state = self.book.worksheet(STATE_SHEET)
+        self.requests = self.book.worksheet(WORKSHEET_NAME)
+        self.prepare_request_sheet()
+
+    def prepare_request_sheet(self):
+        meta = self.book.fetch_sheet_metadata(params={
+            "fields": "sheets(properties(sheetId,gridProperties),basicFilter,tables(name))",
+        })
+        sheet_id = self.requests.id
+        info = next(s for s in meta["sheets"] if s["properties"]["sheetId"] == sheet_id)
+        if info.get("tables"):
+            raise ValueError("На листе «Запросы» обнаружена встроенная таблица")
+        rows = self.requests.get("M1:O1", value_render_option="FORMULA")
+        current = rows[0] if rows else []
+        current = list(current) + [""] * (3 - len(current))
+        if any(value and value != label for value, label in zip(current, REQUEST_HEADERS)):
+            raise ValueError("Столбцы M–O заняты другими заголовками")
+        if current == REQUEST_HEADERS:
+            return
+        updates = [{"updateCells": {
+            "start": {"sheetId": sheet_id, "rowIndex": 0, "columnIndex": 12},
+            "rows": [{"values": [{"userEnteredValue": {"stringValue": label}}
+                                 for label in REQUEST_HEADERS]}],
+            "fields": "userEnteredValue",
+        }}, {"repeatCell": {
+            "range": {"sheetId": sheet_id, "startColumnIndex": 0, "endColumnIndex": 15},
+            "cell": {"userEnteredFormat": {"wrapStrategy": "WRAP"}},
+            "fields": "userEnteredFormat.wrapStrategy",
+        }}, {"updateDimensionProperties": {
+            "range": {"sheetId": sheet_id, "dimension": "COLUMNS",
+                      "startIndex": 12, "endIndex": 15},
+            "properties": {"pixelSize": 165},
+            "fields": "pixelSize",
+        }}]
+        if not info["properties"]["gridProperties"].get("frozenRowCount"):
+            updates.append({"updateSheetProperties": {
+                "properties": {"sheetId": sheet_id, "gridProperties": {"frozenRowCount": 1}},
+                "fields": "gridProperties.frozenRowCount",
+            }})
+        if not info.get("basicFilter"):
+            updates.append({"setBasicFilter": {"filter": {"range": {
+                "sheetId": sheet_id, "startRowIndex": 0, "startColumnIndex": 0,
+                "endColumnIndex": 15,
+            }}}})
+        elif info["basicFilter"]["range"].get("endColumnIndex", 15) < 15:
+            existing_filter = info["basicFilter"]
+            existing_filter["range"]["endColumnIndex"] = 15
+            updates.append({"setBasicFilter": {"filter": existing_filter}})
+        self.book.batch_update({"requests": updates})
+
+    def load(self):
+        return {
+            int(row[0]): json.loads(row[1])
+            for row in self.state.get_all_values()
+            if len(row) == 2 and row[0] and row[1]
+        }
+
+    def save(self, chat_id, record):
+        key = str(chat_id)
+        payload = json.dumps(record, ensure_ascii=False)
+        if len(payload.encode("utf-16-le")) // 2 > 49_000:
+            raise ValueError("Состояние диалога превышает лимит ячейки")
+        matches = [i for i, value in enumerate(self.state.col_values(1), 1) if value == key]
+        if matches:
+            self.state.update(values=[[payload]], range_name=f"B{matches[-1]}", raw=True)
+        else:
+            self.state.append_row([key, payload], value_input_option="RAW")
+
+    def request_row(self, request_id, chat_id):
+        matches = [
+            i for i, value in enumerate(self.requests.col_values(15), 1)
+            if i > 1 and value == request_id
+        ]
+        if not matches:
+            return None
+        if len(matches) != 1:
+            raise ValueError("Найден повторяющийся номер заявки")
+        row = matches[0]
+        if str(self.requests.acell(f"N{row}").value) != str(chat_id):
+            raise ValueError("Заявка принадлежит другому чату")
+        return row
+
+    def append_request(self, request_id, chat_id, data):
+        if self.request_row(request_id, chat_id):
+            return
+        self.book.batch_update({"requests": [{"appendCells": {
+            "sheetId": self.requests.id,
+            "rows": [{"values": [
+                {"userEnteredValue": {"stringValue": str(value)}} for value in data
+            ]}],
+            "fields": "userEnteredValue",
+        }}]})
+
+    def add_to_request(self, request_id, chat_id, operation_id, addition):
+        row = self.request_row(request_id, chat_id)
+        if not row:
+            raise ValueError("Не найдена строка заявки")
+        suffix = f"\nДополнение [{operation_id}]: {addition}"
+        current = self.requests.acell(f"H{row}").value or ""
+        marker = f"\nДополнение [{operation_id}]: "
+        if marker not in current:
+            rows = self.requests.get(f"N{row}:O{row}")
+            if not rows or [str(value) for value in rows[0]] != [str(chat_id), request_id]:
+                raise ValueError("Строка заявки переместилась, повторите запись")
+            updated_parts = current + suffix
+            if len(updated_parts.encode("utf-16-le")) // 2 > 49_000:
+                raise ValueError("В поле запчастей больше нет места")
+            self.requests.update(values=[[updated_parts]], range_name=f"H{row}", raw=True)
 
 
-async def sheet_append_row(data):
-    await asyncio.to_thread(sheet.append_row, data, value_input_option="RAW")
+async def store_call(context, method, *args):
+    async with context.bot_data["sheets_lock"]:
+        return await asyncio.to_thread(getattr(context.bot_data["store"], method), *args)
 
 
-async def sheet_get_last_row():
-    values = await asyncio.to_thread(sheet.get_all_values)
-    return len(values)
+async def checkpoint(context, chat_id, record):
+    await store_call(context, "save", chat_id, record)
+    context.bot_data["records"][chat_id] = deepcopy(record)
 
 
-async def sheet_get_cell(row, column):
-    cell = await asyncio.to_thread(sheet.cell, row, column)
-    return cell.value
+def get_record(update, context):
+    return deepcopy(context.bot_data["records"].get(update.effective_chat.id, {}))
 
 
-async def sheet_update_cell(row, column, value):
-    await asyncio.to_thread(sheet.update_cell, row, column, value)
+async def report_sheet_error(context, chat_id, operation, request_id=None):
+    logger.exception("Сбой Google Sheets: %s", operation)
+    try:
+        await context.bot.send_message(
+            chat_id=ADMIN_CHAT_ID,
+            text=f"⚠️ Google Sheets: {operation}\nTelegram ID: {chat_id}\n"
+                 f"Заявка: {request_id or 'ещё не назначена'}",
+        )
+    except Exception:
+        logger.exception("Не удалось предупредить администратора")
 
 
 # ==================================================
@@ -171,14 +296,25 @@ async def sheet_update_cell(row, column, value):
 
 
 async def begin_request(message, context, source):
-    context.user_data.clear()
-    context.user_data["source"] = source
+    chat_id = message.chat_id
+    record = deepcopy(context.bot_data["records"].get(chat_id, {}))
+    if record.get("pending_addition"):
+        await message.reply_text("Сначала отправьте /retry_addition, чтобы сохранить дополнение.")
+        return
+    record.update(step=MARK, draft={"source": source, "request_id": uuid4().hex})
+    record.pop("addition", None)
+    record.pop("pending_addition", None)
+    try:
+        await checkpoint(context, chat_id, record)
+    except Exception:
+        await report_sheet_error(context, chat_id, "не удалось открыть анкету")
+        await message.reply_text("Анкету не удалось открыть. Попробуйте ещё раз немного позже.")
+        return
     await message.reply_text(
         "Добро пожаловать в магазин!\n\n"
         "Для подбора запчастей укажите марку автомобиля:",
         reply_markup=ReplyKeyboardRemove(),
     )
-    return MARK
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -192,241 +328,362 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def new_request_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
+    if update.effective_chat is None or update.effective_chat.type != "private":
+        await query.answer("Откройте личный чат с ботом.", show_alert=True)
+        return
     await query.answer()
-    source = context.user_data.get("source", "Telegram / прямой")
-    try:
-        await query.edit_message_reply_markup(reply_markup=None)
-    except Exception:
-        logger.exception("Не удалось убрать старые inline-кнопки")
+    record = get_record(update, context)
+    source = (record.get("draft") or record.get("latest") or {}).get("source", "Telegram / прямой")
     logger.info(
         "Новый запрос по кнопке | Telegram ID %s | Источник: %s",
         update.effective_user.id, source,
     )
-    return await begin_request(query.message, context, source)
+    await begin_request(query.message, context, source)
 
 
-async def get_mark(update, context):
-    context.user_data["mark"] = update.message.text.strip()
+async def advance(update, context, draft, step):
+    record = get_record(update, context)
+    record.update(draft=draft, step=step)
+    try:
+        await checkpoint(context, update.effective_chat.id, record)
+    except Exception:
+        await report_sheet_error(context, update.effective_chat.id, "не удалось сохранить шаг анкеты")
+        await update.message.reply_text("Не удалось сохранить ответ. Повторите его немного позже.")
+        return False
+    return True
+
+
+async def get_mark(update, context, draft):
+    draft["mark"] = update.message.text.strip()
+    if not await advance(update, context, draft, MODEL):
+        return
     await update.message.reply_text("Введите модель автомобиля:")
-    return MODEL
 
 
-async def get_model(update, context):
-    context.user_data["model"] = update.message.text.strip()
+async def get_model(update, context, draft):
+    draft["model"] = update.message.text.strip()
+    if not await advance(update, context, draft, YEAR):
+        return
     await update.message.reply_text("Введите год выпуска:")
-    return YEAR
 
 
-async def get_year(update, context):
-    context.user_data["year"] = update.message.text.strip()
+async def get_year(update, context, draft):
+    draft["year"] = update.message.text.strip()
+    if not await advance(update, context, draft, ENGINE):
+        return
     await update.message.reply_text("Введите объём двигателя (например, 1.6):")
-    return ENGINE
 
 
-async def get_engine(update, context):
-    context.user_data["engine"] = update.message.text.strip()
+async def get_engine(update, context, draft):
+    draft["engine"] = update.message.text.strip()
     keyboard = [["Бензин", "Дизель"], ["Газ", "Электричество"]]
+    if not await advance(update, context, draft, FUEL):
+        return
     await update.message.reply_text(
         "Выберите тип топлива:",
         reply_markup=ReplyKeyboardMarkup(keyboard, resize_keyboard=True, one_time_keyboard=True),
     )
-    return FUEL
 
 
-async def get_fuel(update, context):
-    context.user_data["fuel"] = update.message.text.strip()
+async def get_fuel(update, context, draft):
+    draft["fuel"] = update.message.text.strip()
+    if not await advance(update, context, draft, VIN):
+        return
     await update.message.reply_text(
         "Введите VIN автомобиля:", reply_markup=ReplyKeyboardRemove()
     )
-    return VIN
 
 
-async def get_vin(update, context):
-    context.user_data["vin"] = update.message.text.strip().upper()
+async def get_vin(update, context, draft):
+    draft["vin"] = update.message.text.strip().upper()
+    if not await advance(update, context, draft, PARTS):
+        return
     await update.message.reply_text(
         "Какие запчасти Вас интересуют?\n\n"
         "Укажите названия или артикулы, если они Вам известны:"
     )
-    return PARTS
 
 
-async def get_parts(update, context):
-    context.user_data["parts"] = update.message.text.strip()
+async def get_parts(update, context, draft):
+    draft["parts"] = update.message.text.strip()
     phone_keyboard = ReplyKeyboardMarkup(
         [[KeyboardButton("📱 Отправить номер телефона", request_contact=True)]],
         resize_keyboard=True, one_time_keyboard=True,
     )
+    if not await advance(update, context, draft, PHONE):
+        return
     await update.message.reply_text(
         "Укажите Ваш контактный номер телефона.\n\n"
         "Можно ввести номер вручную или нажать кнопку ниже:",
         reply_markup=phone_keyboard,
     )
-    return PHONE
 
 
-async def get_phone(update, context):
+async def get_phone(update, context, draft):
     phone = update.message.contact.phone_number if update.message.contact else update.message.text.strip()
     phone = phone.replace(" ", "")
     if phone.startswith("373"):
         phone = "+" + phone
-    context.user_data["phone"] = phone
+    draft["phone"] = phone
+    if not await advance(update, context, draft, CLIENT):
+        return
     await update.message.reply_text("Как к Вам обращаться?", reply_markup=ReplyKeyboardRemove())
-    return CLIENT
 
 
-async def get_client(update, context):
-    context.user_data["client"] = update.message.text.strip()
+async def get_client(update, context, draft):
+    draft["client"] = update.message.text.strip()
+    if not await advance(update, context, draft, CITY):
+        return
     await update.message.reply_text("Укажите Ваш город:")
-    return CITY
 
 
-async def get_city(update, context):
-    context.user_data["city"] = update.message.text.strip()
+async def get_city(update, context, draft):
     user = update.effective_user
     client_chat_id = update.effective_chat.id
+    record = get_record(update, context)
+    request_id = draft["request_id"]
+    if "submitted_at" not in draft:
+        draft["city"] = update.message.text.strip()
+        draft["submitted_at"] = datetime.datetime.now(TIMEZONE).strftime("%d.%m.%Y %H:%M")
+        draft["username"] = f"@{user.username}" if user.username else ""
     telegram_user = f"@{user.username}" if user.username else (user.full_name or str(user.id))
-    date = datetime.datetime.now(TIMEZONE).strftime("%d.%m.%Y %H:%M")
-    source = context.user_data.get("source", "Telegram / прямой")
+    source = draft["source"]
     data = [
-        date, context.user_data["mark"], context.user_data["model"],
-        context.user_data["year"], context.user_data["engine"],
-        context.user_data["fuel"], context.user_data["vin"],
-        context.user_data["parts"], context.user_data["phone"],
-        context.user_data["client"], context.user_data["city"], source,
+        draft["submitted_at"], draft["mark"], draft["model"],
+        draft["year"], draft["engine"], draft["fuel"], draft["vin"],
+        draft["parts"], draft["phone"], draft["client"], draft["city"], source,
+        draft["username"], client_chat_id, request_id,
     ]
     try:
-        await sheet_append_row(data)
-        context.user_data["sheet_row"] = await sheet_get_last_row()
+        record.update(draft=dict(draft), step=CITY)
+        await checkpoint(context, client_chat_id, record)
+        await store_call(context, "append_request", request_id, client_chat_id, data)
+        record = {"latest": dict(draft), "step": ADD_MORE}
+        await checkpoint(context, client_chat_id, record)
         logger.info("Новый запрос записан в Google Sheets | Источник: %s", source)
     except Exception:
-        logger.exception("Ошибка записи запроса в Google Sheets")
+        await report_sheet_error(context, client_chat_id, "не удалось завершить сохранение заявки", request_id)
         await update.message.reply_text(
-            "Произошла ошибка при отправке запроса.\nПопробуйте ещё раз немного позже.",
+            "Не удалось подтвердить сохранение заявки. "
+            "Отправьте город ещё раз, чтобы повторить запись.",
             reply_markup=ReplyKeyboardRemove(),
         )
-        context.user_data.clear()
-        return ConversationHandler.END
+        return
 
     admin_message = (
         "🔔 НОВЫЙ ЗАПРОС\n\n"
-        f"👤 Клиент: {context.user_data['client']}\n"
-        f"📞 Телефон: {context.user_data['phone']}\n"
-        f"📍 Город: {context.user_data['city']}\n"
+        f"👤 Клиент: {draft['client']}\n"
+        f"📞 Телефон: {draft['phone']}\n"
+        f"📍 Город: {draft['city']}\n"
         f"📊 Источник: {source}\n"
         f"💬 Telegram: {telegram_user}\n"
         f"🆔 Telegram ID: {client_chat_id}\n\n"
-        f"🚗 Марка: {context.user_data['mark']}\n"
-        f"🚘 Модель: {context.user_data['model']}\n"
-        f"📅 Год: {context.user_data['year']}\n"
-        f"⚙️ Двигатель: {context.user_data['engine']}\n"
-        f"⛽ Топливо: {context.user_data['fuel']}\n"
-        f"🔢 VIN: {context.user_data['vin']}\n\n"
+        f"📋 ID заявки: {request_id}\n\n"
+        f"🚗 Марка: {draft['mark']}\n"
+        f"🚘 Модель: {draft['model']}\n"
+        f"📅 Год: {draft['year']}\n"
+        f"⚙️ Двигатель: {draft['engine']}\n"
+        f"⛽ Топливо: {draft['fuel']}\n"
+        f"🔢 VIN: {draft['vin']}\n\n"
         "🔧 Запчасти:\n"
-        f"{context.user_data['parts']}"
+        f"{draft['parts']}"
     )
     try:
-        await context.bot.send_message(
-            chat_id=ADMIN_CHAT_ID, text=admin_message,
-            reply_markup=get_reply_keyboard(client_chat_id),
-        )
+        await send_text(context.bot, ADMIN_CHAT_ID, admin_message, get_reply_keyboard(client_chat_id))
     except Exception:
         logger.exception("Не удалось отправить уведомление администратору")
 
-    context.user_data["waiting_addition"] = False
     await update.message.reply_text(
         "✅ Спасибо! Ваш запрос отправлен.\n\n"
         "Мы свяжемся с Вами в ближайшее время.\n\n"
         "Если хотите добавить запчасти или комментарий к текущему запросу, "
         "нажмите кнопку ниже.\n\n"
         "Для оформления другой заявки нажмите «🆕 Новый запрос».",
-        reply_markup=get_request_keyboard(),
+        reply_markup=get_request_keyboard(request_id=request_id),
     )
-    return ADD_MORE
 
 
 async def add_more_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
+    if update.effective_chat is None or update.effective_chat.type != "private":
+        await query.answer("Откройте личный чат с ботом.", show_alert=True)
+        return
+    chat_id = update.effective_chat.id
+    record = get_record(update, context)
+    request_id = query.data.partition(":")[2]
+    if not request_id:
+        await query.answer("Для старой заявки напишите менеджеру обычным сообщением.", show_alert=True)
+        return
     await query.answer()
     try:
-        await query.edit_message_reply_markup(reply_markup=None)
+        if record.get("pending_addition"):
+            await query.message.reply_text("Сначала отправьте /retry_addition для повторной записи.")
+            return
+        if not await store_call(context, "request_row", request_id, chat_id):
+            await query.message.reply_text("Эта заявка не найдена. Напишите менеджеру обычным сообщением.")
+            return
+        record["addition"] = request_id
+        await checkpoint(context, chat_id, record)
     except Exception:
-        logger.exception("Не удалось убрать старые inline-кнопки")
-    context.user_data["waiting_addition"] = True
+        await report_sheet_error(context, chat_id, "не удалось открыть дополнение", request_id)
+        await query.message.reply_text("Не удалось открыть дополнение. Попробуйте ещё раз.")
+        return
     await query.message.reply_text("Укажите дополнительные запчасти или напишите комментарий:")
-    return ADD_MORE
 
 
-def client_details(context, user):
+def client_details(data, user):
     telegram_user = f"@{user.username}" if user.username else (user.full_name or str(user.id))
     return (
-        f"👤 Клиент: {context.user_data.get('client', user.full_name or '')}\n"
-        f"📞 Телефон: {context.user_data.get('phone', '')}\n"
-        f"📍 Город: {context.user_data.get('city', '')}\n"
-        f"📊 Источник: {context.user_data.get('source', 'Telegram / прямой')}\n"
+        f"👤 Клиент: {data.get('client', user.full_name or '')}\n"
+        f"📞 Телефон: {data.get('phone', '')}\n"
+        f"📍 Город: {data.get('city', '')}\n"
+        f"📊 Источник: {data.get('source', 'Telegram / прямой')}\n"
         f"💬 Telegram: {telegram_user}\n"
         f"🆔 Telegram ID: {user.id}\n"
-        f"🔢 VIN: {context.user_data.get('vin', '')}"
+        f"🔢 VIN: {data.get('vin', '')}"
     )
 
 
-async def add_more_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = update.message.text.strip()
-    user = update.effective_user
-    client_chat_id = update.effective_chat.id
-    if not context.user_data.get("waiting_addition"):
-        admin_message = (
-            "💬 СООБЩЕНИЕ ОТ КЛИЕНТА\n\n"
-            f"{client_details(context, user)}\n\n"
-            "Сообщение:\n"
-            f"{text}"
+def media_input(message):
+    if message.photo:
+        return InputMediaPhoto(message.photo[-1].file_id, caption=message.caption)
+    if message.video:
+        return InputMediaVideo(message.video.file_id, caption=message.caption)
+    return InputMediaDocument(message.document.file_id, caption=message.caption)
+
+
+async def send_text(bot, chat_id, text, keyboard=None):
+    # Запас по длине учитывает и эмодзи, и заголовок сообщения.
+    for offset in range(0, len(text), 1900):
+        await bot.send_message(
+            chat_id=chat_id, text=text[offset:offset + 1900],
+            reply_markup=keyboard if offset == 0 else None,
         )
+
+
+async def copy_attachments(bot, destination, messages, reply_to=None):
+    if len(messages) > 1 and all(m.photo or m.video or m.document for m in messages):
+        await bot.send_media_group(
+            chat_id=destination, media=[media_input(m) for m in messages],
+            reply_to_message_id=reply_to,
+        )
+        return
+    for message in messages:
+        await bot.copy_message(
+            chat_id=destination, from_chat_id=message.chat_id,
+            message_id=message.message_id, reply_to_message_id=reply_to,
+        )
+
+
+async def relay_client(context, messages, user, record):
+    message = messages[0]
+    chat_id = message.chat_id
+    latest = record.get("latest", {})
+    request_id = record.get("addition")
+    is_attachment = message.text is None
+    content = "\n".join(m.text or m.caption or "" for m in messages).strip()
+    if is_attachment:
+        content = f"Вложения: {len(messages)}" + (f"\n{content}" if content else "")
+    if request_id:
+        operation = str(message.media_group_id or message.message_id)
+        current = get_record_for_chat(context, chat_id)
+        pending = current.get("pending_addition")
+        if pending:
+            await message.reply_text("Сначала отправьте /retry_addition для повторной записи.")
+            return
+        if current.get("addition") != request_id:
+            await message.reply_text("Выбранная заявка изменилась. Нажмите кнопку дополнения ещё раз.")
+            return
+        current["pending_addition"] = {
+            "operation": operation, "content": content,
+            "message_ids": [m.message_id for m in messages] if is_attachment else [],
+        }
         try:
-            await context.bot.send_message(
-                chat_id=ADMIN_CHAT_ID, text=admin_message,
-                reply_markup=get_reply_keyboard(client_chat_id),
-            )
-            await update.message.reply_text(
-                "✅ Ваше сообщение отправлено менеджеру.",
-                reply_markup=get_request_keyboard(),
-            )
+            await checkpoint(context, chat_id, current)
         except Exception:
-            logger.exception("Не удалось переслать сообщение клиента администратору")
-            await update.message.reply_text("Не удалось отправить сообщение. Попробуйте ещё раз немного позже.")
-        return ADD_MORE
+            await report_sheet_error(context, chat_id, "не удалось сохранить черновик дополнения", request_id)
+            await message.reply_text("Дополнение не сохранилось. Отправьте его ещё раз.")
+            return
+        await finish_addition(context, message, user, current, messages)
+        return
 
-    addition = text
-    row = context.user_data.get("sheet_row")
+    keyboard = get_reply_keyboard(chat_id)
     try:
-        if row:
-            current_parts = await sheet_get_cell(row, 8) or ""
-            await sheet_update_cell(row, 8, current_parts + "\nДополнение: " + addition)
-            logger.info("Дополнение добавлено в Google Sheets")
+        if is_attachment:
+            notice = await context.bot.send_message(
+                chat_id=ADMIN_CHAT_ID,
+                text="💬 СООБЩЕНИЕ ОТ КЛИЕНТА\n\n" + client_details(latest, user)[:1500],
+                reply_markup=keyboard,
+            )
+            await copy_attachments(context.bot, ADMIN_CHAT_ID, messages, notice.message_id)
         else:
-            logger.warning("Не найден sheet_row для дополнения")
+            await send_text(
+                context.bot, ADMIN_CHAT_ID,
+                f"💬 СООБЩЕНИЕ ОТ КЛИЕНТА\n\n{client_details(latest, user)}\n\n{content}",
+                keyboard,
+            )
     except Exception:
-        logger.exception("Ошибка добавления дополнения в Google Sheets")
-
-    admin_add_message = (
-        "📝 ДОПОЛНЕНИЕ К ЗАПРОСУ\n\n"
-        f"{client_details(context, user)}\n\n"
-        "➕ Дополнение:\n"
-        f"{addition}"
+        logger.exception("Не удалось доставить сообщение клиента")
+        await message.reply_text("Доставка сообщения не подтверждена. Попробуйте ещё раз.")
+        return
+    await message.reply_text(
+        "✅ Ваше сообщение отправлено менеджеру.",
+        reply_markup=get_request_keyboard(request_id=latest["request_id"]) if latest else None,
     )
-    try:
-        await context.bot.send_message(
-            chat_id=ADMIN_CHAT_ID, text=admin_add_message,
-            reply_markup=get_reply_keyboard(client_chat_id),
-        )
-    except Exception:
-        logger.exception("Не удалось отправить дополнение администратору")
 
-    context.user_data["waiting_addition"] = False
-    await update.message.reply_text(
+
+def get_record_for_chat(context, chat_id):
+    return deepcopy(context.bot_data["records"].get(chat_id, {}))
+
+
+async def finish_addition(context, message, user, record, messages=()):
+    request_id = record["addition"]
+    pending = record["pending_addition"]
+    chat_id = message.chat_id
+    try:
+        await store_call(
+            context, "add_to_request", request_id, chat_id, pending["operation"], pending["content"],
+        )
+        record.pop("pending_addition")
+        record.pop("addition")
+        await checkpoint(context, chat_id, record)
+    except Exception:
+        await report_sheet_error(context, chat_id, "не удалось завершить запись дополнения", request_id)
+        await message.reply_text("Запись дополнения не подтверждена. Для повтора отправьте /retry_addition.")
+        return
+    keyboard = get_reply_keyboard(chat_id)
+    try:
+        await send_text(
+            context.bot, ADMIN_CHAT_ID,
+            f"📝 ДОПОЛНЕНИЕ К ЗАПРОСУ\n\n"
+            f"{client_details(record.get('latest', {}), user)}\n"
+            f"📋 ID заявки: {request_id}\n\n{pending['content']}",
+            keyboard,
+        )
+        if messages and pending["message_ids"]:
+            await copy_attachments(context.bot, ADMIN_CHAT_ID, messages)
+        elif pending["message_ids"]:
+            for message_id in pending["message_ids"]:
+                await context.bot.copy_message(
+                    chat_id=ADMIN_CHAT_ID, from_chat_id=chat_id, message_id=message_id,
+                )
+    except Exception:
+        logger.exception("Дополнение сохранено, доставка уведомления не подтверждена")
+        await message.reply_text("Дополнение сохранено. Доставка уведомления менеджеру не подтверждена.")
+        return
+    await message.reply_text(
         "Спасибо! Дополнение к Вашему запросу отправлено.\n\n"
         "Если хотите добавить ещё что-нибудь, нажмите кнопку ниже.",
-        reply_markup=get_request_keyboard("➕ Добавить ещё"),
+        reply_markup=get_request_keyboard("➕ Добавить ещё", request_id),
     )
-    return ADD_MORE
+
+
+async def retry_addition(update, context):
+    record = get_record(update, context)
+    if record.get("pending_addition"):
+        await finish_addition(context, update.message, update.effective_user, record)
+    else:
+        await update.message.reply_text("Дополнений, ожидающих записи, нет.")
 
 
 # ==================================================
@@ -435,7 +692,7 @@ async def add_more_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def reply_to_client_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    if update.effective_user.id != ADMIN_CHAT_ID:
+    if update.effective_chat is None or update.effective_chat.id != ADMIN_CHAT_ID or query.from_user.id != ADMIN_CHAT_ID:
         await query.answer("Эта кнопка доступна только администратору.", show_alert=True)
         return
     await query.answer()
@@ -445,9 +702,12 @@ async def reply_to_client_button(update: Update, context: ContextTypes.DEFAULT_T
         logger.warning("Некорректный callback ответа: %r", query.data)
         await query.message.reply_text("Не удалось определить клиента для ответа.")
         return
-    context.user_data["reply_client_chat_id"] = client_chat_id
+    if client_chat_id == ADMIN_CHAT_ID:
+        await query.message.reply_text("Для проверки ответа используйте отдельный аккаунт клиента.")
+        return
+    context.user_data["reply_choice"] = (client_chat_id, uuid4().hex)
     await query.message.reply_text(
-        f"Введите ответ клиенту (Telegram ID: {client_chat_id}).\n\n"
+        f"Отправьте текст или вложение клиенту (Telegram ID: {client_chat_id}).\n\n"
         "Чтобы отменить ответ, отправьте /cancel_reply."
     )
 
@@ -455,58 +715,133 @@ async def reply_to_client_button(update: Update, context: ContextTypes.DEFAULT_T
 async def cancel_admin_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_CHAT_ID:
         return
-    context.user_data.pop("reply_client_chat_id", None)
+    context.user_data.pop("reply_choice", None)
     await update.message.reply_text("Ответ клиенту отменён.")
 
 
-async def admin_reply_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_CHAT_ID:
-        return
-    client_chat_id = context.user_data.get("reply_client_chat_id")
-    if client_chat_id is None:
-        return
-    reply_text = update.message.text.strip()
+async def send_admin_reply(context, messages, reply_choice):
+    destination, _ = reply_choice
+    message = messages[0]
     try:
-        await context.bot.send_message(
-            chat_id=client_chat_id, text="💬 EUROPAplus:\n\n" + reply_text
-        )
+        if message.text is not None:
+            await send_text(context.bot, destination, "💬 EUROPAplus:\n\n" + message.text)
+        else:
+            await copy_attachments(context.bot, destination, messages)
     except Exception:
-        logger.exception("Не удалось отправить ответ клиенту %s", client_chat_id)
-        await update.message.reply_text(
-            "❌ Ответ не отправлен. Возможно, клиент заблокировал бота.\n"
-            "Адресат сохранён — можно повторить отправку или использовать /cancel_reply."
-        )
-        # Остановка важна и при ошибке: текст менеджера не должен стать заявкой.
-        raise ApplicationHandlerStop
-
-    context.user_data.pop("reply_client_chat_id", None)
-    await update.message.reply_text(
-        f"✅ Ответ отправлен клиенту (Telegram ID: {client_chat_id})."
-    )
-    # Ключевое исправление: не отдаём этот же апдейт ConversationHandler.
-    raise ApplicationHandlerStop
+        logger.exception("Не удалось отправить ответ клиенту %s", destination)
+        await message.reply_text("❌ Доставка ответа не подтверждена. Можно повторить или отправить /cancel_reply.")
+        return
+    if context.user_data.get("reply_choice") == reply_choice:
+        context.user_data.pop("reply_choice")
+    await message.reply_text(f"✅ Ответ отправлен клиенту (Telegram ID: {destination}).")
 
 
-# ==================================================
-# WATCHDOG И ЗАПУСК
-# ==================================================
+QUESTION_HANDLERS = {
+    MARK: get_mark, MODEL: get_model, YEAR: get_year, ENGINE: get_engine,
+    FUEL: get_fuel, VIN: get_vin, PARTS: get_parts, PHONE: get_phone,
+    CLIENT: get_client, CITY: get_city,
+}
+
+
+async def flush_album(context):
+    key = context.job.data
+    async with context.bot_data["routing_lock"]:
+        album = context.bot_data["albums"].pop(key, None)
+        if album is None:
+            return
+        messages = sorted(album["messages"].values(), key=lambda message: message.message_id)
+        if album["reply_choice"]:
+            await send_admin_reply(context, messages, album["reply_choice"])
+        else:
+            await relay_client(context, messages, album["user"], album["record"])
+
+
+async def handle_message(update, context):
+    message = update.message
+    chat_id = message.chat_id
+    async with context.bot_data["routing_lock"]:
+        choice = context.user_data.get("reply_choice") if chat_id == ADMIN_CHAT_ID else None
+        record = get_record(update, context)
+        if chat_id == ADMIN_CHAT_ID and choice is None and "draft" not in record:
+            pending_album = (chat_id, message.media_group_id) in context.bot_data["albums"]
+            if not pending_album:
+                await message.reply_text("Чтобы ответить, нажмите «💬 Ответить клиенту» под уведомлением.")
+                return
+        if message.media_group_id:
+            key = (chat_id, message.media_group_id)
+            album = context.bot_data["albums"].get(key)
+            if album is None:
+                album = {
+                    "messages": {}, "reply_choice": choice,
+                    "record": record, "user": update.effective_user,
+                }
+                context.bot_data["albums"][key] = album
+            else:
+                album["job"].schedule_removal()
+            album["messages"][message.message_id] = message
+            album["job"] = context.job_queue.run_once(
+                flush_album, 1.25, data=key, user_id=update.effective_user.id, chat_id=chat_id,
+            )
+            return
+        if choice:
+            await send_admin_reply(context, [message], choice)
+            return
+        step = record.get("step")
+        if step in QUESTION_HANDLERS and not record.get("addition"):
+            if message.text is not None or (step == PHONE and message.contact):
+                await QUESTION_HANDLERS[step](update, context, record["draft"])
+                return
+        if message.contact:
+            await message.reply_text("Номер контакта принимается на шаге «Телефон».")
+            return
+        await relay_client(context, [message], update.effective_user, record)
+
+
+def lock_route(handler):
+    # Альбом обрабатывается задачей планировщика, поэтому он использует тот же
+    # замок, что и кнопки, команды и обычные сообщения.
+    async def handle(update, context):
+        async with context.bot_data["routing_lock"]:
+            await handler(update, context)
+    return handle
+
 
 async def watchdog(context: ContextTypes.DEFAULT_TYPE):
     try:
         await context.bot.get_me()
-        set_health(telegram_ok=True, last_watchdog_ok=time.time(), failures=0)
+        set_health(telegram_ok=True, last_watchdog_ok=time.monotonic(), failures=0)
     except Exception:
-        state = get_health()
-        failures = state["failures"] + 1
+        failures = get_health()["failures"] + 1
         set_health(telegram_ok=False, failures=failures)
         logger.exception("Watchdog: Telegram API недоступен (%s)", failures)
         if failures >= WATCHDOG_MAX_FAILURES:
-            logger.critical("Watchdog: превышен лимит ошибок Telegram API")
+            logger.critical("Watchdog: остановка процесса для перезапуска Render")
+            context.application.bot_data["restart_requested"] = True
+            context.application.stop_running()
 
 
 async def post_init(application: Application):
+    if application.job_queue is None:
+        raise RuntimeError("Установите python-telegram-bot[job-queue] из requirements.txt")
+    application.bot_data["sheets_lock"] = asyncio.Lock()
+    application.bot_data["routing_lock"] = asyncio.Lock()
+    application.bot_data["albums"] = {}
+    try:
+        store = await asyncio.to_thread(SheetsStore)
+        application.bot_data["store"] = store
+        application.bot_data["records"] = await asyncio.to_thread(store.load)
+    except Exception:
+        logger.exception("Не удалось загрузить постоянное состояние")
+        try:
+            await application.bot.send_message(
+                chat_id=ADMIN_CHAT_ID, text="⚠️ Бот не запустился: недоступно состояние в Google Sheets.",
+            )
+        except Exception:
+            logger.exception("Не удалось предупредить администратора")
+        raise
+
     await application.bot.get_me()
-    set_health(started=True, telegram_ok=True, last_watchdog_ok=time.time(), failures=0)
+    set_health(started=True, telegram_ok=True, last_watchdog_ok=time.monotonic(), failures=0)
     application.job_queue.run_repeating(
         watchdog, interval=WATCHDOG_INTERVAL, first=WATCHDOG_INTERVAL,
         name="telegram_watchdog",
@@ -518,51 +853,36 @@ async def error_handler(update, context):
     logger.error("Необработанная ошибка", exc_info=context.error)
 
 
-def main():
-    start_health_server()
-    application = Application.builder().token(BOT_TOKEN).post_init(post_init).build()
-    application.add_handler(
-        CallbackQueryHandler(reply_to_client_button, pattern=r"^reply:-?\d+$"), group=0
-    )
-    application.add_handler(
-        CommandHandler("cancel_reply", cancel_admin_reply, filters.Chat(ADMIN_CHAT_ID)), group=0
-    )
-    application.add_handler(
+def build_application(token):
+    application = Application.builder().token(token).post_init(post_init).build()
+    private = filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE
+    admin = private & filters.Chat(ADMIN_CHAT_ID) & filters.User(ADMIN_CHAT_ID)
+    application.add_handlers([
+        CallbackQueryHandler(lock_route(reply_to_client_button), pattern=r"^reply:[1-9][0-9]{0,15}$"),
+        CallbackQueryHandler(lock_route(new_request_button), pattern=r"^new_request$"),
+        CallbackQueryHandler(lock_route(add_more_button), pattern=r"^add_more(?::[a-f0-9]{32})?$"),
+        CommandHandler("cancel_reply", lock_route(cancel_admin_reply), admin),
+        CommandHandler("retry_addition", lock_route(retry_addition), private),
+        CommandHandler("start", lock_route(start), private),
         MessageHandler(
-            filters.Chat(ADMIN_CHAT_ID) & filters.TEXT & ~filters.COMMAND,
-            admin_reply_text,
-        ), group=0,
-    )
-
-    text = filters.TEXT & ~filters.COMMAND
-    conversation = ConversationHandler(
-        entry_points=[
-            CommandHandler("start", start),
-            CallbackQueryHandler(new_request_button, pattern="^new_request$"),
-        ],
-        states={
-            MARK: [MessageHandler(text, get_mark)],
-            MODEL: [MessageHandler(text, get_model)],
-            YEAR: [MessageHandler(text, get_year)],
-            ENGINE: [MessageHandler(text, get_engine)],
-            FUEL: [MessageHandler(text, get_fuel)],
-            VIN: [MessageHandler(text, get_vin)],
-            PARTS: [MessageHandler(text, get_parts)],
-            PHONE: [MessageHandler((filters.CONTACT | text), get_phone)],
-            CLIENT: [MessageHandler(text, get_client)],
-            CITY: [MessageHandler(text, get_city)],
-            ADD_MORE: [
-                CallbackQueryHandler(add_more_button, pattern="^add_more$"),
-                CallbackQueryHandler(new_request_button, pattern="^new_request$"),
-                MessageHandler(text, add_more_text),
-            ],
-        },
-        fallbacks=[CommandHandler("start", start)],
-        allow_reentry=True,
-    )
-    application.add_handler(conversation, group=1)
+            private & ~filters.COMMAND
+            & (filters.TEXT | filters.CONTACT | filters.PHOTO | filters.VIDEO
+               | filters.Document.ALL | filters.VOICE),
+            handle_message,
+        ),
+    ])
     application.add_error_handler(error_handler)
-    application.run_polling(allowed_updates=Update.ALL_TYPES)
+    return application
+
+
+def main():
+    if not BOT_TOKEN:
+        raise RuntimeError("Не задана переменная окружения BOT_TOKEN")
+    start_health_server()
+    application = build_application(BOT_TOKEN)
+    application.run_polling(allowed_updates=["message", "callback_query"])
+    if application.bot_data.get("restart_requested"):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":
