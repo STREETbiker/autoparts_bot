@@ -29,6 +29,11 @@ from telegram.ext import (
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 ADMIN_CHAT_ID = 1112183569
+MANAGER_FORUM_ID = int(os.environ.get("MANAGER_FORUM_ID") or "0")
+MANAGER_USER_IDS = {ADMIN_CHAT_ID} | {
+    int(value.strip()) for value in os.environ.get("MANAGER_USER_IDS", "").split(",")
+    if value.strip()
+}
 
 SHEET_ID = "19klP5Uw-_gLe8LS9N5-dzs_53qhAucQisACPMGLbpzs"
 WORKSHEET_NAME = "Запросы"
@@ -458,7 +463,9 @@ async def get_city(update, context, draft):
         record.update(draft=dict(draft), step=CITY)
         await checkpoint(context, client_chat_id, record)
         await store_call(context, "append_request", request_id, client_chat_id, data)
-        record = {"latest": dict(draft), "step": ADD_MORE}
+        record.pop("draft", None)
+        record.pop("addition", None)
+        record.update(latest=dict(draft), step=ADD_MORE)
         await checkpoint(context, client_chat_id, record)
         logger.info("Новый запрос записан в Google Sheets | Источник: %s", source)
     except Exception:
@@ -489,8 +496,16 @@ async def get_city(update, context, draft):
         f"{draft['parts']}"
     )
     try:
-        await send_text(context.bot, ADMIN_CHAT_ID, admin_message, get_reply_keyboard(client_chat_id))
-        context.bot_data["last_admin_thread"] = (client_chat_id, request_id)
+        topic = await customer_topic(context, client_chat_id, user)
+        if topic:
+            try:
+                await send_text(context.bot, MANAGER_FORUM_ID, admin_message, thread_id=topic)
+            except Exception:
+                logger.exception("Не удалось опубликовать заявку в теме")
+                topic = None
+        if not topic:
+            await send_text(context.bot, ADMIN_CHAT_ID, admin_message, get_reply_keyboard(client_chat_id))
+            context.bot_data["last_admin_thread"] = (client_chat_id, request_id)
     except Exception:
         logger.exception("Не удалось отправить уведомление администратору")
 
@@ -532,6 +547,61 @@ async def add_more_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.message.reply_text("Укажите дополнительные запчасти или напишите комментарий:")
 
 
+async def check_manager_forum(bot, group_id):
+    chat = await bot.get_chat(group_id)
+    if not chat.is_forum or chat.type != "supergroup":
+        raise ValueError("В группе менеджеров должны быть включены темы")
+    extra = chat.api_kwargs or {}
+    if chat.username or getattr(chat, "active_usernames", None) or extra.get("active_usernames"):
+        raise ValueError("Группа менеджеров должна быть закрытой")
+    member = await bot.get_chat_member(group_id, bot.id)
+    if member.status != "administrator" or not member.can_manage_topics:
+        raise ValueError("Боту нужно право управления темами")
+
+
+async def customer_topic(context, chat_id, user):
+    if not MANAGER_FORUM_ID:
+        return None
+    try:
+        await check_manager_forum(context.bot, MANAGER_FORUM_ID)
+        record = get_record_for_chat(context, chat_id)
+        binding = record.get("manager_topic", {})
+        if binding.get("group") == MANAGER_FORUM_ID:
+            thread = binding["thread"]
+            if forum_customer(context, thread) == chat_id:
+                return thread
+            raise ValueError("Неоднозначная привязка темы клиента")
+        pending = context.bot_data.setdefault("uncommitted_topics", {})
+        if chat_id not in pending:
+            name = " ".join((record.get("latest", {}).get("client") or user.full_name or "Клиент").split())
+            label = f"@{user.username}" if user.username else f"ID {chat_id}"
+            topic = await context.bot.create_forum_topic(
+                MANAGER_FORUM_ID, f"{name[:43]} · {label[:45]}",
+            )
+            pending[chat_id] = topic.message_thread_id
+        thread = pending[chat_id]
+        if thread <= 1 or forum_customer(context, thread) is not None:
+            raise ValueError("Неоднозначная тема клиента")
+        record["manager_topic"] = {"group": MANAGER_FORUM_ID, "thread": thread}
+        record.pop("assigned_manager", None)
+        await checkpoint(context, chat_id, record)
+        pending.pop(chat_id)
+        try:
+            await context.bot.send_message(
+                chat_id=MANAGER_FORUM_ID, message_thread_id=thread, protect_content=True,
+                text="Сообщения из этой темы бот отправляет клиенту. /release — снять назначение.",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("Взять в работу", callback_data="claim_customer"),
+                ]]),
+            )
+        except Exception:
+            logger.exception("Не удалось отправить подсказку в тему")
+        return thread
+    except Exception:
+        logger.exception("Тема клиента недоступна, используется личный чат администратора")
+        return None
+
+
 def admin_notice_header(context, title, thread, data, user):
     name = " ".join((data.get("client") or user.full_name or str(user.id)).split())[:80]
     lines = [f"{title} · {name}"]
@@ -553,26 +623,29 @@ def media_input(message):
     return InputMediaDocument(message.document.file_id, caption=message.caption)
 
 
-async def send_text(bot, chat_id, text, keyboard=None):
+async def send_text(bot, chat_id, text, keyboard=None, thread_id=None):
     # Запас по длине учитывает и эмодзи, и заголовок сообщения.
     for offset in range(0, len(text), 1900):
         await bot.send_message(
             chat_id=chat_id, text=text[offset:offset + 1900],
             reply_markup=keyboard if offset == 0 else None,
+            message_thread_id=thread_id, protect_content=bool(thread_id),
         )
 
 
-async def copy_attachments(bot, destination, messages, reply_to=None):
+async def copy_attachments(bot, destination, messages, reply_to=None, thread_id=None):
     if len(messages) > 1 and all(m.photo or m.video or m.document for m in messages):
         await bot.send_media_group(
             chat_id=destination, media=[media_input(m) for m in messages],
             reply_to_message_id=reply_to,
+            message_thread_id=thread_id, protect_content=bool(thread_id),
         )
         return
     for message in messages:
         await bot.copy_message(
             chat_id=destination, from_chat_id=message.chat_id,
             message_id=message.message_id, reply_to_message_id=reply_to,
+            message_thread_id=thread_id, protect_content=bool(thread_id),
         )
 
 
@@ -606,6 +679,15 @@ async def relay_client(context, messages, user, record):
             await message.reply_text("Дополнение не сохранилось. Отправьте его ещё раз.")
             return
         await finish_addition(context, message, user, current, messages)
+        return
+
+    topic = await customer_topic(context, chat_id, user)
+    if topic:
+        try:
+            await copy_attachments(context.bot, MANAGER_FORUM_ID, messages, thread_id=topic)
+        except Exception:
+            logger.exception("Не удалось доставить сообщение в тему менеджеров")
+            await message.reply_text("Доставка сообщения не подтверждена. Попробуйте ещё раз.")
         return
 
     keyboard = get_reply_keyboard(chat_id)
@@ -655,23 +737,28 @@ async def finish_addition(context, message, user, record, messages=()):
         await report_sheet_error(context, chat_id, "не удалось завершить запись дополнения", request_id)
         await message.reply_text("Запись дополнения не подтверждена. Для повтора отправьте /retry_addition.")
         return
-    keyboard = get_reply_keyboard(chat_id)
+    topic = await customer_topic(context, chat_id, user)
+    destination = MANAGER_FORUM_ID if topic else ADMIN_CHAT_ID
+    keyboard = None if topic else get_reply_keyboard(chat_id)
     thread = (chat_id, request_id)
     latest = record.get("latest", {})
     data = latest if latest.get("request_id") == request_id else {}
-    header = admin_notice_header(context, "📝 Дополнение", thread, data, user)
+    header = "📝 К заявке " + request_id[:8] if topic else admin_notice_header(
+        context, "📝 Дополнение", thread, data, user,
+    )
     try:
         await send_text(
-            context.bot, ADMIN_CHAT_ID,
+            context.bot, destination,
             header if pending["message_ids"] else f"{header}\n{pending['content']}",
-            keyboard,
+            keyboard, thread_id=topic,
         )
         if messages and pending["message_ids"]:
-            await copy_attachments(context.bot, ADMIN_CHAT_ID, messages)
+            await copy_attachments(context.bot, destination, messages, thread_id=topic)
         elif pending["message_ids"]:
             for message_id in pending["message_ids"]:
                 await context.bot.copy_message(
-                    chat_id=ADMIN_CHAT_ID, from_chat_id=chat_id, message_id=message_id,
+                    chat_id=destination, from_chat_id=chat_id, message_id=message_id,
+                    message_thread_id=topic, protect_content=bool(topic),
                 )
     except Exception:
         logger.exception("Дополнение сохранено, доставка уведомления не подтверждена")
@@ -743,6 +830,125 @@ async def send_admin_reply(context, messages, reply_choice):
     await message.reply_text(f"✅ Ответ отправлен клиенту (Telegram ID: {destination}).")
 
 
+def forum_customer(context, thread):
+    if not isinstance(thread, int) or thread <= 1:
+        return None
+    matches = [
+        client_id for client_id, record in context.bot_data["records"].items()
+        if client_id > 0 and record.get("manager_topic") == {
+            "group": MANAGER_FORUM_ID, "thread": thread,
+        }
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def is_manager_topic(message, user):
+    return (
+        MANAGER_FORUM_ID and message and message.chat_id == MANAGER_FORUM_ID
+        and message.is_topic_message
+        and user and not user.is_bot and user.id in MANAGER_USER_IDS
+    )
+
+
+async def manager_notice(context, thread, text):
+    await context.bot.send_message(
+        chat_id=MANAGER_FORUM_ID, message_thread_id=thread, text=text, protect_content=True,
+    )
+
+
+async def send_forum_reply(context, messages, thread, manager_id, client_id):
+    if forum_customer(context, thread) != client_id or manager_id not in MANAGER_USER_IDS:
+        return
+    record = get_record_for_chat(context, client_id)
+    assigned = record.get("assigned_manager")
+    if assigned and assigned != manager_id:
+        await manager_notice(context, thread, "Тема уже в работе у другого менеджера.")
+        return
+    try:
+        await check_manager_forum(context.bot, MANAGER_FORUM_ID)
+        await copy_attachments(context.bot, client_id, messages)
+    except Exception:
+        logger.exception("Не удалось отправить ответ из темы")
+        await manager_notice(context, thread, "Доставка клиенту не подтверждена. Повторите отправку.")
+
+
+async def handle_forum_message_locked(update, context):
+    message, user = update.message, update.effective_user
+    if not is_manager_topic(message, user) or message.sender_chat:
+        return
+    thread = message.message_thread_id
+    client_id = forum_customer(context, thread)
+    if client_id is None:
+        return
+    if message.media_group_id:
+        key = ("forum", thread, user.id, message.media_group_id)
+        queue_album(context, key, message, forum_reply=(thread, user.id, client_id))
+        return
+    await send_forum_reply(context, [message], thread, user.id, client_id)
+
+
+async def claim_customer(update, context):
+    query = update.callback_query
+    message, user = query.message, query.from_user
+    if not is_manager_topic(message, user):
+        await query.answer("Кнопка доступна менеджерам в теме клиента.", show_alert=True)
+        return
+    thread = message.message_thread_id
+    client_id = forum_customer(context, thread)
+    if client_id is None:
+        await query.answer("К этой теме не привязан клиент.", show_alert=True)
+        return
+    record = get_record_for_chat(context, client_id)
+    if record.get("assigned_manager"):
+        await query.answer("Эта тема уже в работе.")
+        return
+    try:
+        record["assigned_manager"] = user.id
+        await checkpoint(context, client_id, record)
+    except Exception:
+        await report_sheet_error(context, client_id, "не удалось назначить менеджера")
+        await query.answer("Назначение не сохранилось.", show_alert=True)
+        return
+    await query.answer("Тема у вас в работе.")
+    name = " ".join(user.full_name.split())[:80]
+    await manager_notice(context, thread, f"👤 В работе · {name}")
+
+
+async def release_customer(update, context):
+    message, user = update.message, update.effective_user
+    if not is_manager_topic(message, user) or message.sender_chat:
+        return
+    thread = message.message_thread_id
+    client_id = forum_customer(context, thread)
+    if client_id is None:
+        return
+    record = get_record_for_chat(context, client_id)
+    assigned = record.get("assigned_manager")
+    if not assigned or user.id not in {ADMIN_CHAT_ID, assigned}:
+        return
+    try:
+        record.pop("assigned_manager")
+        await checkpoint(context, client_id, record)
+    except Exception:
+        await report_sheet_error(context, client_id, "не удалось снять назначение")
+        await manager_notice(context, thread, "Не удалось снять назначение. Попробуйте ещё раз.")
+        return
+    await manager_notice(context, thread, "Тема свободна.")
+
+
+async def forum_id(update, context):
+    chat = update.effective_chat
+    if update.message.sender_chat or not chat.is_forum:
+        return
+    try:
+        await check_manager_forum(context.bot, chat.id)
+    except Exception:
+        logger.exception("Группа не готова для режима менеджеров")
+        await update.message.reply_text("Нужна закрытая группа с темами и право бота управлять темами.")
+        return
+    await update.message.reply_text(f"MANAGER_FORUM_ID={chat.id}")
+
+
 QUESTION_HANDLERS = {
     MARK: get_mark, MODEL: get_model, YEAR: get_year, ENGINE: get_engine,
     FUEL: get_fuel, VIN: get_vin, PARTS: get_parts, PHONE: get_phone,
@@ -753,14 +959,31 @@ QUESTION_HANDLERS = {
 async def flush_album(context):
     key = context.job.data
     async with context.bot_data["routing_lock"]:
-        album = context.bot_data["albums"].pop(key, None)
-        if album is None:
+        albums = context.bot_data["albums"]
+        album = albums.get(key)
+        if album is None or album["job"] is not context.job:
             return
+        albums.pop(key)
         messages = sorted(album["messages"].values(), key=lambda message: message.message_id)
-        if album["reply_choice"]:
+        if album.get("forum_reply"):
+            await send_forum_reply(context, messages, *album["forum_reply"])
+        elif album["reply_choice"]:
             await send_admin_reply(context, messages, album["reply_choice"])
         else:
             await relay_client(context, messages, album["user"], album["record"])
+
+
+def queue_album(context, key, message, **route):
+    albums = context.bot_data["albums"]
+    album = albums.get(key)
+    if album is None:
+        album = albums[key] = {"messages": {}, **route}
+    else:
+        album["job"].schedule_removal()
+    album["messages"][message.message_id] = message
+    album["job"] = context.job_queue.run_once(
+        flush_album, 1.25, data=key, user_id=message.from_user.id, chat_id=message.chat_id,
+    )
 
 
 async def handle_message(update, context):
@@ -776,18 +999,9 @@ async def handle_message(update, context):
                 return
         if message.media_group_id:
             key = (chat_id, message.media_group_id)
-            album = context.bot_data["albums"].get(key)
-            if album is None:
-                album = {
-                    "messages": {}, "reply_choice": choice,
-                    "record": record, "user": update.effective_user,
-                }
-                context.bot_data["albums"][key] = album
-            else:
-                album["job"].schedule_removal()
-            album["messages"][message.message_id] = message
-            album["job"] = context.job_queue.run_once(
-                flush_album, 1.25, data=key, user_id=update.effective_user.id, chat_id=chat_id,
+            queue_album(
+                context, key, message, reply_choice=choice,
+                record=record, user=update.effective_user,
             )
             return
         if choice:
@@ -864,6 +1078,8 @@ def build_application(token):
     application = Application.builder().token(token).post_init(post_init).build()
     private = filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE
     admin = private & filters.Chat(ADMIN_CHAT_ID) & filters.User(ADMIN_CHAT_ID)
+    media = filters.PHOTO | filters.VIDEO | filters.Document.ALL | filters.VOICE
+    managers = filters.Chat(MANAGER_FORUM_ID) & filters.User(user_id=MANAGER_USER_IDS)
     application.add_handlers([
         CallbackQueryHandler(lock_route(reply_to_client_button), pattern=r"^reply:[1-9][0-9]{0,15}$"),
         CallbackQueryHandler(lock_route(new_request_button), pattern=r"^new_request$"),
@@ -871,10 +1087,17 @@ def build_application(token):
         CommandHandler("cancel_reply", lock_route(cancel_admin_reply), admin),
         CommandHandler("retry_addition", lock_route(retry_addition), private),
         CommandHandler("start", lock_route(start), private),
+        CommandHandler("forum_id", forum_id,
+                       filters.ChatType.SUPERGROUP & filters.User(ADMIN_CHAT_ID)),
+        CommandHandler("release", lock_route(release_customer), managers),
+        CallbackQueryHandler(lock_route(claim_customer), pattern=r"^claim_customer$"),
+        MessageHandler(
+            managers & filters.UpdateType.MESSAGE & ~filters.COMMAND & (filters.TEXT | media),
+            lock_route(handle_forum_message_locked),
+        ),
         MessageHandler(
             private & ~filters.COMMAND
-            & (filters.TEXT | filters.CONTACT | filters.PHOTO | filters.VIDEO
-               | filters.Document.ALL | filters.VOICE),
+            & (filters.TEXT | filters.CONTACT | media),
             handle_message,
         ),
     ])
