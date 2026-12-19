@@ -17,6 +17,7 @@ from telegram import (
     InlineKeyboardMarkup, InlineKeyboardButton,
     InputMediaPhoto, InputMediaVideo, InputMediaDocument,
 )
+from telegram.error import TelegramError
 from telegram.ext import (
     Application, CommandHandler, MessageHandler, CallbackQueryHandler,
     ContextTypes, filters,
@@ -60,12 +61,12 @@ def get_source(context):
     return "Telegram / прямой"
 
 
-def get_request_keyboard(add_text="➕ Добавить к запросу", request_id=None):
-    callback = f"add_more:{request_id}" if request_id else "add_more"
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton(add_text, callback_data=callback)],
-        [InlineKeyboardButton("🆕 Новый запрос", callback_data="new_request")],
-    ])
+def get_request_keyboard(request_id, *, previous=False):
+    if previous:
+        button = InlineKeyboardButton("➕ Добавить к заявке", callback_data=f"add_more:{request_id}")
+    else:
+        button = InlineKeyboardButton("🆕 Новый запрос", callback_data=f"new_request:{request_id}")
+    return InlineKeyboardMarkup([[button]])
 
 
 def get_reply_keyboard(client_chat_id):
@@ -306,6 +307,7 @@ async def begin_request(message, context, source):
     if record.get("pending_addition"):
         await message.reply_text("Сначала отправьте /retry_addition, чтобы сохранить дополнение.")
         return
+    previous = record.get("latest") if not record.get("draft") else None
     record.update(step=MARK, draft={"source": source, "request_id": uuid4().hex})
     record.pop("addition", None)
     record.pop("pending_addition", None)
@@ -315,11 +317,39 @@ async def begin_request(message, context, source):
         await report_sheet_error(context, chat_id, "не удалось открыть анкету")
         await message.reply_text("Анкету не удалось открыть. Попробуйте ещё раз немного позже.")
         return
+    if previous:
+        try:
+            await show_previous_request(message, context, previous)
+        except TelegramError:
+            logger.exception("Не удалось показать предыдущую заявку")
     await message.reply_text(
         "Добро пожаловать в магазин!\n\n"
         "Для подбора запчастей укажите марку автомобиля:",
         reply_markup=ReplyKeyboardRemove(),
     )
+
+
+async def show_previous_request(message, context, request):
+    request_id = request["request_id"]
+    vehicle = " ".join(
+        " ".join(request.get(key, "").split())[:60] for key in ("mark", "model")
+    ).strip()
+    details = " · ".join(filter(None, (vehicle, request.get("submitted_at"), f"№ {request_id[:8]}")))
+    text = f"Предыдущая заявка\n{details}"
+    parts = " ".join(request.get("parts", "").split())
+    if parts:
+        text += "\n" + (parts[:240] + "…" if len(parts) > 240 else parts)
+    keyboard = get_request_keyboard(request_id, previous=True)
+    confirmation_id = request.get("confirmation_id")
+    if confirmation_id:
+        try:
+            await context.bot.edit_message_text(
+                chat_id=message.chat_id, message_id=confirmation_id, text=text, reply_markup=keyboard,
+            )
+            return
+        except TelegramError:
+            logger.warning("Не удалось обновить карточку предыдущей заявки %s", request_id, exc_info=True)
+    await message.reply_text(text, reply_markup=keyboard)
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -336,8 +366,15 @@ async def new_request_button(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if update.effective_chat is None or update.effective_chat.type != "private":
         await query.answer("Откройте личный чат с ботом.", show_alert=True)
         return
-    await query.answer()
     record = get_record(update, context)
+    request_id = query.data.partition(":")[2]
+    if record.get("draft"):
+        await query.answer("Новая анкета уже открыта.", show_alert=True)
+        return
+    if request_id and request_id != record.get("latest", {}).get("request_id"):
+        await query.answer("Откройте кнопку под текущей заявкой.", show_alert=True)
+        return
+    await query.answer()
     source = (record.get("draft") or record.get("latest") or {}).get("source", "Telegram / прямой")
     logger.info(
         "Новый запрос по кнопке | Telegram ID %s | Источник: %s",
@@ -509,14 +546,17 @@ async def get_city(update, context, draft):
     except Exception:
         logger.exception("Не удалось отправить уведомление администратору")
 
-    await update.message.reply_text(
+    confirmation = await update.message.reply_text(
         "✅ Спасибо! Ваш запрос отправлен.\n\n"
-        "Мы свяжемся с Вами в ближайшее время.\n\n"
-        "Если хотите добавить запчасти или комментарий к текущему запросу, "
-        "нажмите кнопку ниже.\n\n"
-        "Для оформления другой заявки нажмите «🆕 Новый запрос».",
-        reply_markup=get_request_keyboard(request_id=request_id),
+        "Пишите менеджеру прямо сюда. Можно отправить текст или фото.",
+        reply_markup=get_request_keyboard(request_id),
     )
+    record = get_record_for_chat(context, client_chat_id)
+    record["latest"]["confirmation_id"] = confirmation.message_id
+    try:
+        await checkpoint(context, client_chat_id, record)
+    except Exception:
+        await report_sheet_error(context, client_chat_id, "не удалось сохранить карточку заявки", request_id)
 
 
 async def add_more_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -529,6 +569,9 @@ async def add_more_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     request_id = query.data.partition(":")[2]
     if not request_id:
         await query.answer("Для старой заявки напишите менеджеру обычным сообщением.", show_alert=True)
+        return
+    if request_id == record.get("latest", {}).get("request_id") and not record.get("draft"):
+        await query.answer("По текущей заявке просто напишите в чат.", show_alert=True)
         return
     await query.answer()
     try:
@@ -714,7 +757,6 @@ async def relay_client(context, messages, user, record):
     context.bot_data["last_admin_thread"] = thread
     await message.reply_text(
         "✅ Ваше сообщение отправлено менеджеру.",
-        reply_markup=get_request_keyboard(request_id=latest["request_id"]) if latest else None,
     )
 
 
@@ -765,11 +807,7 @@ async def finish_addition(context, message, user, record, messages=()):
         await message.reply_text("Дополнение сохранено. Доставка уведомления менеджеру не подтверждена.")
         return
     context.bot_data["last_admin_thread"] = thread
-    await message.reply_text(
-        # Невидимые символы расширяют сообщение и кнопки под ним.
-        "Добавлено к заявке" + "\u2800" * 12,
-        reply_markup=get_request_keyboard("➕ Добавить ещё", request_id),
-    )
+    await message.reply_text("Добавлено к заявке")
 
 
 async def retry_addition(update, context):
@@ -1082,7 +1120,7 @@ def build_application(token):
     managers = filters.Chat(MANAGER_FORUM_ID) & filters.User(user_id=MANAGER_USER_IDS)
     application.add_handlers([
         CallbackQueryHandler(lock_route(reply_to_client_button), pattern=r"^reply:[1-9][0-9]{0,15}$"),
-        CallbackQueryHandler(lock_route(new_request_button), pattern=r"^new_request$"),
+        CallbackQueryHandler(lock_route(new_request_button), pattern=r"^new_request(?::[a-f0-9]{32})?$"),
         CallbackQueryHandler(lock_route(add_more_button), pattern=r"^add_more(?::[a-f0-9]{32})?$"),
         CommandHandler("cancel_reply", lock_route(cancel_admin_reply), admin),
         CommandHandler("retry_addition", lock_route(retry_addition), private),
