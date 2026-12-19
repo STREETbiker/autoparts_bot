@@ -322,6 +322,13 @@ async def begin_request(message, context, source):
             await show_previous_request(message, context, previous)
         except TelegramError:
             logger.exception("Не удалось показать предыдущую заявку")
+        if previous.get("confirmation_pinned") and previous.get("confirmation_id"):
+            try:
+                await context.bot.unpin_chat_message(
+                    chat_id=chat_id, message_id=previous["confirmation_id"],
+                )
+            except TelegramError:
+                logger.warning("Не удалось снять закреп заявки", exc_info=True)
     await message.reply_text(
         "Добро пожаловать в магазин!\n\n"
         "Для подбора запчастей укажите марку автомобиля:",
@@ -551,12 +558,35 @@ async def get_city(update, context, draft):
         "Пишите менеджеру прямо сюда. Можно отправить текст или фото.",
         reply_markup=get_request_keyboard(request_id),
     )
-    record = get_record_for_chat(context, client_chat_id)
-    record["latest"]["confirmation_id"] = confirmation.message_id
+    await pin_current_request(update.message, context, confirmation.message_id)
+
+
+async def pin_current_request(message, context, confirmation_id=None):
+    chat_id = message.chat_id
+    record = get_record_for_chat(context, chat_id)
+    latest = record.get("latest")
+    if not latest or record.get("draft") or latest.get("confirmation_pinned"):
+        return
+    saved_confirmation_id = latest.get("confirmation_id")
     try:
-        await checkpoint(context, client_chat_id, record)
+        confirmation_id = confirmation_id or saved_confirmation_id
+        if not confirmation_id:
+            confirmation = await message.reply_text(
+                "🆕 Новый запрос\nПишите менеджеру прямо сюда.",
+                reply_markup=get_request_keyboard(latest["request_id"]),
+            )
+            confirmation_id = confirmation.message_id
+        latest["confirmation_id"] = confirmation_id
+        await context.bot.pin_chat_message(chat_id=chat_id, message_id=confirmation_id, disable_notification=True)
+        latest["confirmation_pinned"] = True
+    except TelegramError:
+        logger.warning("Не удалось закрепить кнопку новой заявки", exc_info=True)
+        if not confirmation_id or confirmation_id == saved_confirmation_id:
+            return
+    try:
+        await checkpoint(context, chat_id, record)
     except Exception:
-        await report_sheet_error(context, client_chat_id, "не удалось сохранить карточку заявки", request_id)
+        logger.exception("Не удалось сохранить закреп заявки %s", latest["request_id"])
 
 
 async def add_more_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -627,15 +657,16 @@ async def customer_topic(context, chat_id, user):
             raise ValueError("Неоднозначная тема клиента")
         record["manager_topic"] = {"group": MANAGER_FORUM_ID, "thread": thread}
         record.pop("assigned_manager", None)
+        record.pop("assignment_id", None)
+        record.pop("manager_control_id", None)
+        record.pop("assigned_manager_name", None)
         await checkpoint(context, chat_id, record)
         pending.pop(chat_id)
         try:
             await context.bot.send_message(
                 chat_id=MANAGER_FORUM_ID, message_thread_id=thread, protect_content=True,
-                text="Сообщения из этой темы бот отправляет клиенту. /release — снять назначение.",
-                reply_markup=InlineKeyboardMarkup([[
-                    InlineKeyboardButton("Взять в работу", callback_data="claim_customer"),
-                ]]),
+                text="Сообщения из этой темы бот отправляет клиенту.",
+                reply_markup=manager_topic_keyboard(),
             )
         except Exception:
             logger.exception("Не удалось отправить подсказку в тему")
@@ -731,6 +762,8 @@ async def relay_client(context, messages, user, record):
         except Exception:
             logger.exception("Не удалось доставить сообщение в тему менеджеров")
             await message.reply_text("Доставка сообщения не подтверждена. Попробуйте ещё раз.")
+        else:
+            await pin_current_request(message, context)
         return
 
     keyboard = get_reply_keyboard(chat_id)
@@ -755,6 +788,7 @@ async def relay_client(context, messages, user, record):
         await message.reply_text("Доставка сообщения не подтверждена. Попробуйте ещё раз.")
         return
     context.bot_data["last_admin_thread"] = thread
+    await pin_current_request(message, context)
     await message.reply_text(
         "✅ Ваше сообщение отправлено менеджеру.",
     )
@@ -888,10 +922,39 @@ def is_manager_topic(message, user):
     )
 
 
-async def manager_notice(context, thread, text):
+def manager_topic_keyboard(assignment_id=None):
+    if assignment_id:
+        button = InlineKeyboardButton("Освободить тему", callback_data=f"release_customer:{assignment_id}")
+    else:
+        button = InlineKeyboardButton("Взять в работу", callback_data="claim_customer")
+    return InlineKeyboardMarkup([[button]])
+
+
+async def manager_notice(context, thread, text, keyboard=None):
     await context.bot.send_message(
         chat_id=MANAGER_FORUM_ID, message_thread_id=thread, text=text, protect_content=True,
+        reply_markup=keyboard,
     )
+
+
+async def update_manager_control(context, thread, record):
+    label = record.get("assigned_manager_name")
+    text = f"👤 В работе · {label}" if label else (
+        "👤 Тема в работе" if record.get("assigned_manager") else "Тема свободна."
+    )
+    keyboard = manager_topic_keyboard(record.get("assignment_id"))
+    if record.get("manager_control_id"):
+        try:
+            await context.bot.edit_message_text(
+                chat_id=MANAGER_FORUM_ID, message_id=record["manager_control_id"],
+                text=text, reply_markup=keyboard,
+            )
+            return
+        except TelegramError as error:
+            if "message is not modified" in str(error).lower():
+                return
+            logger.warning("Не удалось обновить сообщение темы %s", thread, exc_info=True)
+    await manager_notice(context, thread, text, keyboard)
 
 
 async def send_forum_reply(context, messages, thread, manager_id, client_id):
@@ -937,41 +1000,69 @@ async def claim_customer(update, context):
         await query.answer("К этой теме не привязан клиент.", show_alert=True)
         return
     record = get_record_for_chat(context, client_id)
-    if record.get("assigned_manager"):
+    assigned = record.get("assigned_manager")
+    if assigned and user.id not in {ADMIN_CHAT_ID, assigned}:
         await query.answer("Эта тема уже в работе.")
         return
-    try:
-        record["assigned_manager"] = user.id
-        await checkpoint(context, client_id, record)
-    except Exception:
-        await report_sheet_error(context, client_id, "не удалось назначить менеджера")
-        await query.answer("Назначение не сохранилось.", show_alert=True)
-        return
-    await query.answer("Тема у вас в работе.")
-    name = " ".join(user.full_name.split())[:80]
-    await manager_notice(context, thread, f"👤 В работе · {name}")
+    assignment_id = record.get("assignment_id")
+    control_id = record.get("manager_control_id") or message.message_id
+    if not assigned or not assignment_id or not record.get("manager_control_id"):
+        assignment_id = assignment_id if assigned and assignment_id else uuid4().hex
+        try:
+            record.update(
+                assigned_manager=assigned or user.id, assignment_id=assignment_id,
+                manager_control_id=control_id,
+            )
+            if not assigned or user.id == assigned:
+                record["assigned_manager_name"] = " ".join(user.full_name.split())[:80]
+            await checkpoint(context, client_id, record)
+        except Exception:
+            await report_sheet_error(context, client_id, "не удалось назначить менеджера")
+            await query.answer("Назначение не сохранилось.", show_alert=True)
+            return
+    await query.answer("Тема у вас в работе." if not assigned else None)
+    await update_manager_control(context, thread, record)
 
 
 async def release_customer(update, context):
-    message, user = update.message, update.effective_user
-    if not is_manager_topic(message, user) or message.sender_chat:
+    query = update.callback_query
+    message = query.message if query else update.message
+    user = update.effective_user
+    if not is_manager_topic(message, user) or (not query and message.sender_chat):
+        if query:
+            await query.answer("Кнопка доступна менеджерам в теме клиента.", show_alert=True)
         return
     thread = message.message_thread_id
     client_id = forum_customer(context, thread)
     if client_id is None:
+        if query:
+            await query.answer("К этой теме не привязан клиент.", show_alert=True)
         return
     record = get_record_for_chat(context, client_id)
     assigned = record.get("assigned_manager")
     if not assigned or user.id not in {ADMIN_CHAT_ID, assigned}:
+        if query:
+            await query.answer("Освободить занятую тему может ответственный или администратор.", show_alert=True)
+        return
+    if query and query.data.partition(":")[2] != record.get("assignment_id"):
+        await query.answer("Эта кнопка относится к прошлому назначению.", show_alert=True)
         return
     try:
         record.pop("assigned_manager")
+        record.pop("assignment_id", None)
+        record.pop("assigned_manager_name", None)
         await checkpoint(context, client_id, record)
     except Exception:
         await report_sheet_error(context, client_id, "не удалось снять назначение")
-        await manager_notice(context, thread, "Не удалось снять назначение. Попробуйте ещё раз.")
+        error = "Не удалось снять назначение. Попробуйте ещё раз."
+        if query:
+            await query.answer(error, show_alert=True)
+        else:
+            await manager_notice(context, thread, error)
         return
-    await manager_notice(context, thread, "Тема свободна.")
+    if query:
+        await query.answer("Тема освобождена.")
+    await update_manager_control(context, thread, record)
 
 
 async def forum_id(update, context):
@@ -1129,6 +1220,7 @@ def build_application(token):
                        filters.ChatType.SUPERGROUP & filters.User(ADMIN_CHAT_ID)),
         CommandHandler("release", lock_route(release_customer), managers),
         CallbackQueryHandler(lock_route(claim_customer), pattern=r"^claim_customer$"),
+        CallbackQueryHandler(lock_route(release_customer), pattern=r"^release_customer:[a-f0-9]{32}$"),
         MessageHandler(
             managers & filters.UpdateType.MESSAGE & ~filters.COMMAND & (filters.TEXT | media),
             lock_route(handle_forum_message_locked),
